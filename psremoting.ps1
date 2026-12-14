@@ -55,16 +55,16 @@
    way.
 ================================================================================
 #>
-# NOTE: deliberately NO param() block and NO [CmdletBinding()]. An advanced
-# script (even just [Parameter(ValueFromRemainingArguments)] alone promotes
-# it) binds psexec-style flags against common-parameter abbreviations and
-# dies: '-p' -> -ProgressAction/-PipelineVariable "ambiguous", '-v' ->
-# -Verbose, '-c' -> -Confirm, etc. The automatic $args array receives EVERY
-# raw token untouched, and this script pre-tokenizes the command line itself
-# (Get-ScriptArgv below). Do not add param()/CmdletBinding() without
-# re-testing the full flag surface: advanced binding eats -p/-v/-c as
-# common-parameter abbreviations. PS 5.1 behaves identically for unbound
-# args in a script.
+<#
+NOTE: deliberately NO param() block and NO [CmdletBinding()]. An advanced
+script (even [Parameter(ValueFromRemainingArguments)] alone promotes it)
+binds psexec-style flags against common-parameter abbreviations and dies:
+'-p' -> -ProgressAction/-PipelineVariable "ambiguous", '-v' -> -Verbose,
+'-c' -> -Confirm. The automatic $args array receives EVERY raw token
+untouched and this script pre-tokenizes the command line itself
+(Get-ScriptArgv below). Do not add param()/CmdletBinding() without
+re-testing the full flag surface.
+#>
 
 $script:Version    = '1.7.1'
 $script:OrigArgv   = @($args)   # capture script-level automatic $args NOW:
@@ -76,15 +76,13 @@ $script:Banner     = $true
 $script:Verbose2   = $false   # -v mapped-action echo
 $script:OverallExit = 0
 
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------
 # Command-line tokenization
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------
 function Split-WindowsCommandLine {
-    # Minimal Win32-style splitter: splits on whitespace outside double
-    # quotes; double quotes are consumed as grouping. Backslash-escaped
-    # quotes (\") are NOT re-processed because powershell.exe -File / -Command
-    # have already consumed the native quoting layer once. Caveat documented
-    # in README: args containing literal spaces need to arrive as one token.
+    # Minimal Win32-style splitter: splits on whitespace outside double quotes;
+    # quotes are consumed as grouping. Backslash-escaped quotes are NOT
+    # re-processed - powershell.exe -File/-Command consumed that layer once.
     param([string]$Line)
     $tokens = New-Object System.Collections.Generic.List[string]
     $sb = New-Object System.Text.StringBuilder
@@ -109,10 +107,9 @@ function Get-ScriptArgv {
         # .NET Core / PowerShell 7 only; throws PropertyNotFound on 5.1.
         $raw = [Environment]::CommandLine
         if ($raw) {
-            # Only trust the raw line if it actually contains OUR script path
-            # (powershell.exe -File psremoting.ps1 ...). Cutting at an
-            # arbitrary .ps1 token would misfire when another script invokes
-            # us via & 'other.ps1'-style calls (raw line names the OUTER ps1).
+            # Only trust the raw line if it contains OUR script path (the
+            # -File argument). Cutting at an arbitrary .ps1 token would misfire
+            # when another script invokes us (raw line names the OUTER ps1).
             $leaf = ''
             try { if ($PSCommandPath) { $leaf = [System.IO.Path]::GetFileName($PSCommandPath) } } catch { }
             if (-not $leaf) { $leaf = 'psremoting.ps1' }
@@ -132,10 +129,9 @@ function Get-ScriptArgv {
         # and including our script path, if present.
         $toks = @()
         $seen = $false
-        # Strip the leading launcher token ONLY when it is actually our script (an
-        # exact case-insensitive filename match), not anything ending in .ps1 - a
-        # loose suffix match once ate a "-w C:\x\run.ps1" value and shifted every
-        # later argument.
+        # Strip the leading launcher token ONLY on an exact case-insensitive
+        # filename match - a loose .ps1 suffix match once ate a "-w C:\x\run.ps1"
+        # value and shifted every later argument.
         $scriptLeaf = 'psremoting.ps1'
         try { if ($PSCommandPath) { $scriptLeaf = [System.IO.Path]::GetFileName($PSCommandPath) } } catch { }
         foreach ($a in $script:OrigArgv) {
@@ -155,13 +151,15 @@ function Get-ScriptArgv {
     , $toks
 }
 
-# ---------------------------------------------------------------------------
-# Logging infrastructure: credential sanitizer (PwlScrub), Windows Event Log
-# (channel "pwrshlexec", lazy-init, NEVER fatal), and the registry-gated
-# debug file trace. All three degrade silently on platforms without the API
-# (e.g. the Linux pwsh used by the dev/ harnesses) or without elevation.
-# None of them may ever fail a patch job.
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------
+# Logging infrastructure
+# ------------------------------------------------------------
+<#
+Credential sanitizer (PwlScrub), Windows Event Log (channel "pwrshlexec",
+lazy-init, NEVER fatal) and the registry-gated debug file trace. All three
+degrade silently on platforms without the API (e.g. the Linux pwsh used by
+the dev/ harnesses) or without elevation. None may ever fail a patch job.
+#>
 $script:PwlSecrets    = @()    # actual credential values (-p/-pfile/password env var); masked in every event/trace string
 $script:CredSource     = 'none' # source tiers: -p | -pfile | password env var | prompt | none (event 160 field; NEVER the secret)
 $script:EventLogTried  = $false
@@ -172,47 +170,31 @@ $script:DebugTraceFile = $null
 $script:DebugTraceMaxBytes = 0   # size cap from HKLM LogMaxBytes (default 5 MiB)
 
 function PwlScrub {
-    # Shared sanitizer. Applied to EVERY event string, every trace line, and
-    # stdout-safe tool-composed strings (never to remote payload output, which
-    # must pass through verbatim). FIXED pipeline order:
-    #  1. KEY MASK: a deterministic scanner masks credential-ish key=value /
-    #     key:value forms - keys: pass(word|wd), passwd, pw, pwd, pass,
-    #     secret, token, bearer, apikey, api_key/api-key, key, credential(s),
-    #     authorization, proxy-authorization - case-insensitive, '=' or ':'
-    #     separator with optional surrounding whitespace. The ENTIRE remainder
-    #     of the line after the
-    #     separator becomes *** (key name + original separator preserved):
-    #     multi-word value tails ('password: foo bar baz') and scheme +
-    #     credential header forms ('authorization: Bearer <jwt>',
-    #     'Authorization: Basic <b64>') can no longer leak past the first
-    #     token. The value tail is masked to END-OF-LINE - deliberately NOT
-    #     stopped at ; & ) delimiters: a delimiter-limited mask would still
-    #     leak multi-word secrets, end-of-line is the simplest and safest
-    #     rule for log strings. The word boundary is checked via the neighbor
-    #     character (not a pattern), which keeps longer words like 'monkey='
-    #     from matching the 'key' alternative.
-    #  2. LITERAL VALUE MASK: any occurrence of an ACTUAL credential value
-    #     held in script state (from -p / -p=<value> / -pfile / the password
-    #     env var) becomes ***. Runs AFTER the key mask; it still catches
-    #     values that appear outside any key=value form (e.g. 'auth for
-    #     <secret> done').
-    #  3. SINGLE-LINE guarantee: CR/LF become the VISIBLE escapes \r \n AFTER
-    #     masking, so every event/trace string stays ONE physical line - no
-    #     forged trace lines.
-    #  4. TRUNCATION at 4000 chars.
-    # The key mask is a single forward string scan - no patterns, no
-    # backtracking possible by construction (4000-char adversarial lines
-    # verified fast in dev/parse.ps1 case (k)). Never throws.
+    <#
+    PwlScrub - shared credential sanitizer for EVERY event string, every trace
+    line and stdout-safe tool-composed string; NEVER for remote payload output,
+    which passes through verbatim. FIXED pipeline order:
+      1. KEY MASK: deterministic forward scanner masks credential-ish key=value
+         / key:value forms (password/passwd/pwd/pass/pw, secret, token, bearer,
+         apikey/api_key/api-key, key, credential(s), authorization,
+         proxy-authorization; case-insensitive). The value tail masks to
+         END-OF-LINE - delimiter-limited masks would still leak multi-word
+         secrets; a neighbor-char word boundary keeps 'monkey=' from matching
+         'key'.
+      2. LITERAL VALUE MASK: actual credential values held in script state
+         (-p / -p=<value> / -pfile / password env var) become ***; runs after
+         the key mask and catches values outside any key=value form.
+      3. SINGLE-LINE: CR/LF become the visible escapes \r \n AFTER masking, so
+         every event/trace string stays one physical line (no forged lines).
+      4. TRUNCATION at 4000 chars.
+    String ops only - no patterns, no backtracking by construction. Never throws.
+    #>
     param([string]$s)
     if ($null -eq $s) { return '' }
     try {
-        # KEY MASK - deterministic scanner (string ops only). One forward
-        # pass: at each ASCII-letter position with a clean word boundary in
-        # front, try the fixed key list (case-insensitive). A hit needs the
-        # separator structure (optional whitespace, ':' or '=', optional
-        # whitespace, at least one non-space char); on a hit the key and the
-        # separator are preserved verbatim and everything from the first
-        # non-space char to end-of-line becomes ***.
+        # KEY MASK - deterministic scanner (string ops only): one forward
+        # pass over letter positions with a clean word boundary; a hit keeps
+        # key + separator verbatim and masks the value tail to ***.
         $keys = @('password','passwd','pwd','pass','pw','secret','token','bearer',
                   'apikey','api_key','api-key','key','credential','credentials',
                   'authorization','proxy-authorization')
@@ -226,11 +208,9 @@ function PwlScrub {
             # Keys all start with an ASCII letter, so only letter positions
             # can begin a match (ordinal IndexOf - no culture folding).
             if ($asciiLetters.IndexOf($c) -ge 0) {
-                # Word-boundary check via the neighbor char: the character
-                # before the key must NOT be a word character (letters/digits/
-                # '_' plus the Unicode mark/connector classes that count as
-                # word characters). This is what keeps 'monkey=' from matching
-                # the 'key' alternative.
+                # Word-boundary check via the neighbor char: the char before the
+                # key must NOT be a word character (letters/digits/'_' plus
+                # Unicode mark/connector classes) - keeps 'monkey=' off 'key'.
                 $boundary = ($i -eq 0)
                 if (-not $boundary) {
                     $p = $s[$i - 1]
@@ -243,10 +223,8 @@ function PwlScrub {
                         if (($i + $key.Length) -gt $len) { continue }
                         $seg = $s.Substring($i, $key.Length)
                         # Case-insensitive matching folds exactly two non-ASCII
-                        # chars onto letters (verified over the whole BMP):
-                        # U+0130 (dotted capital I) -> 'i' and U+212A (Kelvin
-                        # sign) -> 'k'. Mirror that fold so the key match stays
-                        # exact with plain string ops.
+                        # chars onto letters (BMP-verified): U+0130 -> 'i',
+                        # U+212A -> 'k'. Mirror the fold for exact string-ops matching.
                         if ($seg.IndexOf([char]0x0130) -ge 0) { $seg = $seg.Replace([char]0x0130, 'i') }
                         if ($seg.IndexOf([char]0x212A) -ge 0) { $seg = $seg.Replace([char]0x212A, 'k') }
                         if (-not [string]::Equals($seg, $key, [StringComparison]::OrdinalIgnoreCase)) { continue }
@@ -260,10 +238,9 @@ function PwlScrub {
                         $q = $k
                         while (($q -lt $len) -and [char]::IsWhiteSpace($s[$q])) { $q++ }
                         if ($q -ge $len) { continue }   # no value char after the separator
-                        # Mask from the first non-space char ($q) to END OF
-                        # LINE - just before the next LF (a CR inside the tail
-                        # is part of the masked span, matching the old
-                        # end-of-line rule). Key + separator preserved verbatim.
+                        # Mask from the first non-space char ($q) to END OF LINE
+                        # - just before the next LF (a CR inside the tail is part
+                        # of the masked span). Key + separator preserved verbatim.
                         $mEnd = $s.IndexOf("`n", $q)
                         if ($mEnd -lt 0) { $mEnd = $len }
                         [void]$sb.Append($s.Substring($i, $j - $i))
@@ -292,29 +269,20 @@ function PwlScrub {
 }
 
 function Scrub-PwlPassTokens {
-    # GENERAL guard for warning / error strings that echo user tokens. Any
-    # token starting with a password-flag prefix gets its glued VALUE
-    # replaced by *** - the flag NAME is preserved, the value tail never
-    # reaches job output or logs. Covers multi-dash and SLASH prefixes (a
-    # leading run of one or more '-'/'/' characters, so '--p<value>' and
-    # '/p<value>' shapes are included), TAB and '=' glue separators (a TAB
-    # between the stem and the value is glue INSIDE one token, not a word
-    # break; a SPACE still ends the match so bare '-p' and '-p <word>' prose
-    # survive), and the pass/passwd stems. Known flag NAMES are deliberately
-    # NOT masked: the exact names -pfile, -priority and -prompt protect the
-    # static '-pfile'/'-priority'/'-prompt' text inside this tool's own
-    # refusal messages from being eaten; -pfileX/-priorityX/-promptX-style
-    # NON-exact forms still mask (they are not flag names). Exclusions stay
-    # EXACT-NAME only - never stem-prefix exclusions. Complements PwlScrub,
-    # which masks KNOWN secret values + key=value forms: this guard
-    # structurally masks glued -p<value>-shaped tokens even when the value is
-    # not (yet) in the mask list. -u glue is NOT masked on purpose: -u values
-    # are user names, not secrets.
-    # Implementation: a deterministic scanner (string ops only, no patterns,
-    # no backtracking traps) - leading '-'/'/' run, stem set matched
-    # longest-first (password, passwd, pwd, pass, pw, then bare p with the
-    # exact-name exclusions), a TAB/'=' glue run, then the value: masking
-    # requires at least one non-space char after the glue run. Never throws.
+    <#
+    Guard for warning/error strings that echo user tokens: any token starting
+    with a password-flag prefix gets its glued VALUE replaced by *** (the flag
+    NAME is preserved; the value never reaches job output or logs). Covers
+    multi-dash and slash prefixes ('--p<value>', '/p<value>'), TAB and '=' glue
+    (a TAB inside a token is glue, not a word break; a SPACE ends the match),
+    and the pass/passwd stems. Known flag NAMES -pfile/-priority/-prompt are
+    deliberately NOT masked (static text in this tool's own refusal messages);
+    NON-exact forms (-pfileX-style) still mask. Exclusions are EXACT-NAME only.
+    -u glue is NOT masked (-u values are user names, not secrets). Complements
+    PwlScrub (known secret values + key=value forms): this guard masks glued
+    -p<value> shapes structurally, even for values not yet in the mask list.
+    Deterministic scanner, string ops only, no backtracking traps. Never throws.
+    #>
     param([string]$s)
     if ([string]::IsNullOrEmpty($s)) { return $s }
     try {
@@ -334,12 +302,9 @@ function Scrub-PwlPassTokens {
                     if (($j + $stem.Length) -gt $len) { continue }
                     if (-not [string]::Equals($s.Substring($j, $stem.Length), $stem, [StringComparison]::OrdinalIgnoreCase)) { continue }
                     if ($stem -eq 'p') {
-                        # Exact-name exclusions: 'p' directly followed by
-                        # 'file' / 'riority' / 'rompt' (the words AFTER the
-                        # stem p) with NO further ASCII letter
-                        # (end-of-string counts) is a flag NAME, not a
-                        # glued password. '-pfileX'-style non-exact forms stay
-                        # maskable (a trailing letter defeats the exclusion).
+                        # Exact-name exclusions: 'p' + 'file'/'riority'/'rompt' with
+                        # NO further ASCII letter (end-of-string counts) is a flag
+                        # NAME, not a glued password; '-pfileX' still masks.
                         $excluded = $false
                         $asciiLetters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
                         foreach ($ex in @('file','riority','rompt')) {
@@ -352,10 +317,9 @@ function Scrub-PwlPassTokens {
                             if (-not [string]::Equals($exSeg, $ex, [StringComparison]::OrdinalIgnoreCase)) { continue }
                             $after = $j + 1 + $ex.Length
                             if ($after -ge $len) { $excluded = $true; break }
-                            # The "no further letter" check: under case-
-                            # insensitive matching the letter class is A-Z, a-z
-                            # PLUS the two fold chars U+0130 and U+212A (verified
-                            # over the whole BMP). Anything else is not a letter.
+                            # The "no further letter" check: case-insensitive
+                            # letter class = A-Z, a-z PLUS fold chars U+0130 and
+                            # U+212A (BMP-verified). Anything else is not a letter.
                             $ac = $s[$after]
                             if (($asciiLetters.IndexOf($ac) -ge 0) -or ($ac -eq [char]0x0130) -or ($ac -eq [char]0x212A)) { continue }   # -pfileX: not exact
                             $excluded = $true
@@ -367,12 +331,9 @@ function Scrub-PwlPassTokens {
                     $stemEnd = $j + $stem.Length
                     $r = $stemEnd
                     while (($r -lt $len) -and (($s[$r] -eq "`t") -or ($s[$r] -eq '='))) { $r++ }
-                    # The value must start with a non-space char. When the
-                    # glue run ends at whitespace (or the string ends), the
-                    # run gives back its last chars: the glue chars are
-                    # themselves non-space, so scanning the run backwards for
-                    # the first non-space char reproduces the old backtracking
-                    # behavior exactly.
+                    # The value must start with a non-space char; when the glue
+                    # run ends at whitespace (or the string ends), scanning it
+                    # backwards for the first non-space char reproduces old behavior.
                     $q = -1
                     if (($r -lt $len) -and -not [char]::IsWhiteSpace($s[$r])) { $q = $r }
                     else {
@@ -401,12 +362,9 @@ function Scrub-PwlPassTokens {
 }
 
 function Test-PwlArgControlChar {
-    # HARD-RULE scanner. Returns the index of the first raw CR (0x0D) / LF
-    # (0x0A) / U+2028 / U+2029 character in a string, or -1 when there is
-    # none. Such tokens would split a log line (or forge a second trace
-    # line) and land raw in warning/trace paths, so they are refused BEFORE
-    # any classification/trace runs and the refusal message carries the
-    # POSITION index only - never the token content. Never throws.
+    # HARD-RULE scanner: index of the first raw CR/LF/U+2028/U+2029 in $s,
+    # or -1. Such tokens would split or forge log lines, so they are refused
+    # BEFORE any classification/trace; the refusal carries POSITION only.
     param([string]$s)
     if ([string]::IsNullOrEmpty($s)) { return -1 }
     for ($i = 0; $i -lt $s.Length; $i++) {
@@ -445,22 +403,19 @@ function Test-PwlHostToken {
 }
 
 function Get-PwlCredRemainder {
-    # Classify ONE argv token as a credential-shaped flag token. Returns the
-    # password remainder ('' =
-    # credential-shaped but carries no value), or $null when the token is
-    # NOT credential-shaped. Normalization: strip the leading run of '-'
-    # and '/' characters, case-fold, then
-    #   (1) delimiter form: split the stem at the first TAB/space/'=' -
-    #       when the stem is a credential stem, the token is a credential
-    #       token in that form and the remainder follows the delimiter;
-    #   (2) glued form (no delimiter present): the LONGEST credential-stem
-    #       prefix (password/passwd/pwd/pass/pw/p); remainder = the rest.
-    # Credential stems: p, pw, pwd, pass, password, passwd. Exclusions are
-    # EXACT-NAME only (pfile, priority, prompt - never stem-prefix
-    # exclusions, so -pRiorityx-style glue keeps capturing as credentials;
-    # -prompt is a flag name and is unaffected). Tokens that do not start
-    # with '-' or '/' are never credential tokens (payload words stay
-    # payload words). Never throws.
+    <#
+    Classify ONE argv token as a credential-shaped flag token: returns the
+    password remainder ('' = credential-shaped but carries no value), or $null
+    when NOT credential-shaped. Normalization: strip the leading run of '-' and
+    '/' characters, case-fold, then (1) delimiter form: split at the first
+    TAB/space/'=' - a credential stem there means the token is a credential
+    token and the remainder follows the delimiter; (2) glued form (no
+    delimiter): the LONGEST credential-stem prefix (password/passwd/pwd/pass/
+    pw/p), remainder = the rest. Stems: p, pw, pwd, pass, password, passwd.
+    Exclusions are EXACT-NAME only (pfile, priority, prompt - never stem-
+    prefix, so -pRiorityx-style glue still captures). Tokens not starting
+    with '-' or '/' are never credential tokens. Never throws.
+    #>
     param([string]$t)
     if ([string]::IsNullOrEmpty($t)) { return $null }
     if (-not ($t.StartsWith('-') -or $t.StartsWith('/'))) { return $null }
@@ -491,13 +446,15 @@ function Get-PwlCredRemainder {
 }
 
 function Initialize-PwlEventLog {
-    # Lazy one-time init of the "pwrshlexec" custom channel + "pwrshlexec"
-    # source. Creating a custom log needs elevation: the FIRST run as admin
-    # creates it (README has the manual 2-line snippet). Any failure (no
-    # admin, non-Windows, API/cmdlet missing) degrades to NO event logging -
-    # with exactly ONE Write-Warning - and the tool NEVER fails a patch job
-    # over it. Provider metadata (LogRetention etc.) is deliberately left at
-    # system defaults; this tool never limits, retunes, or clears the log.
+    <#
+    Lazy one-time init of the "pwrshlexec" channel + "pwrshlexec" source.
+    Creating a custom log needs elevation: the FIRST run as admin creates it
+    (README has the manual 2-line snippet). Any failure (no admin, non-Windows,
+    API/cmdlet missing) degrades to NO event logging - with exactly ONE
+    Write-Warning - and the tool NEVER fails a patch job over it. Provider
+    metadata (LogRetention etc.) is deliberately left at system defaults; this
+    tool never limits, retunes, or clears the log.
+    #>
     if ($script:EventLogTried) { return $script:EventLogOk }
     $script:EventLogTried = $true
     try {
@@ -535,29 +492,25 @@ function Write-PwlEvent {
 }
 
 function Initialize-PwlDebugTrace {
-    # Debug file trace. Gate: HKLM:\SOFTWARE\pwrshlexec\Debug
-    # (DWORD) == 1 enables; if the HKLM key is missing, fall back to
-    # HKCU:\SOFTWARE\pwrshlexec\Debug. Any error, missing value, or non-Windows
-    # platform => disabled, silent, zero-overhead (Write-PwlTrace checks one
-    # boolean and returns).
-    # Log dir: HKLM:\SOFTWARE\pwrshlexec LogPath (string), else %ProgramData%\pwrshlexec\Logs.
-    # File: pwl-YYYYMMDD.log (UTC date); dir created if missing.
-    # A newly created log dir is locked down with the same icacls recipe as
-    # the remote drop dir (inheritance stripped; SYSTEM + Administrators full
-    # control). If creation/hardening fails (the classic case: a non-admin
-    # writer against a pre-hardened default dir), we fall back to
-    # %LOCALAPPDATA%\pwrshlexec\Logs with the same treatment and NOTE it in
-    # the notice line. A size cap (HKLM LogMaxBytes, default 5242880) rolls
-    # an over-cap file to <name>.old-YYYYMMDDHHMM before appending (see
-    # Write-PwlTrace); .old files are never auto-deleted - clean them per your
-    # disk policy (README).
-    # The gate is REGISTRY-FIRST: an explicit HKLM Debug value - including
-    # Debug=0, a deliberate admin control - is final; the test hook below may
-    # only enable tracing where HKLM has NO explicit Debug value.
-    # HARNESS-ONLY TEST HOOK: the debug-test env var checked in the elseif
-    # below forces the gate ON where the registry API is unavailable (used by
-    # dev/parse.ps1 case (g) on Linux). It bypasses ONLY the registry read -
-    # nothing else - and is not a product feature.
+    <#
+    Debug file trace. Gate: HKLM:\SOFTWARE\pwrshlexec\Debug (DWORD) == 1 enables;
+    a missing HKLM key falls back to HKCU:\SOFTWARE\pwrshlexec\Debug. Any error,
+    missing value, or non-Windows platform => disabled, silent, zero-overhead
+    (Write-PwlTrace checks one boolean and returns).
+    Log dir: HKLM LogPath (string), else %ProgramData%\pwrshlexec\Logs; file
+    pwl-YYYYMMDD.log (UTC date). New log dirs are locked down with the same
+    icacls recipe as the remote drop dir; if creation/hardening fails, fall back
+    to %LOCALAPPDATA%\pwrshlexec\Logs with the same treatment (noted in the
+    notice line). Size cap (HKLM LogMaxBytes, default 5242880) rolls an over-cap
+    file to <name>.old-YYYYMMDDHHMM before appending (see Write-PwlTrace); .old
+    files are never auto-deleted - clean per your disk policy (README).
+    The gate is REGISTRY-FIRST: an explicit HKLM Debug value - including Debug=0,
+    a deliberate admin control - is final; the test hook may only enable tracing
+    where HKLM has NO explicit Debug value. HARNESS-ONLY TEST HOOK: the debug-test
+    env var (PWRSHLEXEC_DEBUG_TEST=1) forces the gate ON where the registry API
+    is unavailable (dev/parse.ps1 case (g) on Linux). It bypasses ONLY the
+    registry read - nothing else - and is not a product feature.
+    #>
     try {
         $on = $false
         $v = $null
@@ -591,11 +544,9 @@ function Initialize-PwlDebugTrace {
             if ($pd) { $logDir = [System.IO.Path]::Combine($pd, 'pwrshlexec', 'Logs') }
         }
         if (-not $logDir) { return }   # cannot resolve a path => stay disabled
-        # Create the dir and lock its ACL at creation. If that fails (non-admin
-        # writer, pre-existing hardened dir, ...), fall back to
-        # %LOCALAPPDATA%\pwrshlexec\Logs with the same treatment and note it.
-        # Where icacls is unavailable (non-Windows harness hosts) the ACL step
-        # is skipped - tracing stays a debug aid, never a job breaker.
+        # Create the dir and lock its ACL at creation; on failure fall back to
+        # %LOCALAPPDATA%\pwrshlexec\Logs (same treatment, noted). No icacls
+        # (non-Windows hosts) => ACL step skipped; tracing never breaks a job.
         $fname = 'pwl-' + (Get-Date).ToUniversalTime().ToString('yyyyMMdd') + '.log'
         $fallbackDir = $null
         if ($env:LOCALAPPDATA) { $fallbackDir = [System.IO.Path]::Combine([string]$env:LOCALAPPDATA, 'pwrshlexec', 'Logs') }
@@ -626,9 +577,8 @@ function Initialize-PwlDebugTrace {
         $script:DebugTraceFile = [System.IO.Path]::Combine($chosen, $fname)
         $script:DebugTraceOn = $true
         # The notice is emitted HERE - at the gate decision - so it is truly
-        # unconditional: not suppressed by -nobanner, and printed even if a
-        # later trace-file creation/write fails. Event 160 fires at the same
-        # point.
+        # unconditional: not suppressed by -nobanner, printed even if a later
+        # trace-file creation/write fails. Event 160 fires at the same point.
         Write-Output ('Debug trace: ' + $script:DebugTraceFile + $note)
         Write-PwlEvent 160 ('debug-trace ENABLED at startup; file=' + $script:DebugTraceFile + $note)
     } catch {
@@ -645,11 +595,9 @@ function Write-PwlTrace {
     param([string]$Area, [string]$Message, [string]$Level = 'TRACE')
     if (-not $script:DebugTraceOn) { return }
     try {
-        # Size cap with rotation. Before appending, if the file exceeds the cap
-        # (HKLM LogMaxBytes, default 5 MiB), rename it to
-        # <name>.old-YYYYMMDDHHMM (overwriting any previous .old from the same
-        # minute) and start fresh. .old files are NEVER auto-deleted - clean
-        # them up per your disk policy (documented in README).
+        # Size cap with rotation: before appending, an over-cap file (HKLM
+        # LogMaxBytes, default 5 MiB) is renamed to <name>.old-YYYYMMDDHHMM
+        # (same-minute .old overwritten). .old files are never auto-deleted.
         if ($script:DebugTraceMaxBytes -gt 0 -and [System.IO.File]::Exists($script:DebugTraceFile)) {
             $len = (New-Object System.IO.FileInfo($script:DebugTraceFile)).Length
             if ($len -gt $script:DebugTraceMaxBytes) {
@@ -668,9 +616,9 @@ function Write-PwlTrace {
     } catch { }
 }
 
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------
 # Option parsing (psexec flag surface)
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------
 function Show-Usage {
     Write-Output "Usage: psremoting \\host1>[,<host2>...] | @hostsfile [-u USER] [-p PASS] [-prompt] [-s] [-i [n]] [-d] [-c] [-r DIR] [-w WORKDIR] [-timeout SECS] [-high|-low|-priority V] [-v] [-keep] [-ssl|-http] [-nobanner] [-accepteula] <command> [args...]"
     Write-Output "Flags ignored for compatibility (accepted, no-op): -h -x -accepteula -r <servicename> (no service is ever created)."
@@ -680,11 +628,9 @@ function Show-Usage {
 function Write-StdErr { param([string]$Msg) [Console]::Error.WriteLine($Msg) }
 
 function Test-PwlUncPath {
-    # UNC detection that NORMALIZES SLASHES FIRST. The Win32 path layer treats
-    # a leading '//' as UNC, so a literal StartsWith('\') check misses
-    # '//server/share' (and mixed variants like '/\...' / '\\//...').
-    # Normalize '/' -> '\' once, then test for a leading '\\'. Used by EVERY
-    # UNC-gated path: -c source, @file, -w, -r, -pfile.
+    # UNC detection that NORMALIZES SLASHES FIRST: Win32 treats a leading '//'
+    # as UNC, so a bare StartsWith('\') misses it. Normalize '/' -> '\' once,
+    # then test. Used by EVERY UNC gate (-c source, @file, -w, -r, -pfile).
     param([string]$p)
     if ([string]::IsNullOrEmpty($p)) { return $false }
     $norm = $p.Replace('/', '\')
@@ -692,16 +638,16 @@ function Test-PwlUncPath {
 }
 
 function Test-PwlPfileWorldWritable {
-    # Decide whether a -pfile password file carries a world-writable Allow ACE
-    # (Everyone / Users / Authenticated Users holding any write-capable right).
-    # A world-writable password file lets ANY local user swap the password the
-    # tool then presents to every target. Returns:
-    #   'world-writable' - refuse to read the file;
-    #   'ok'             - no world-writable grant found;
-    #   'unavailable'    - no ACL API on this platform (Get-Acl is Windows-only)
-    #                      or inspection failed; degrade with a trace note.
-    #                      On Windows Get-Acl always exists, so the check is
-    #                      enforced exactly where it matters.
+    <#
+    Decide whether a -pfile password file carries a world-writable Allow ACE
+    (Everyone / Users / Authenticated Users holding any write-capable right). A
+    world-writable password file lets ANY local user swap the password the tool
+    then presents to every target. Returns: 'world-writable' - refuse to read the
+    file; 'ok' - no world-writable grant found; 'unavailable' - no ACL API on
+    this platform (Get-Acl is Windows-only) or inspection failed; degrade with a
+    trace note. On Windows Get-Acl always exists, so the check is enforced
+    exactly where it matters.
+    #>
     param([string]$Path)
     try {
         if (-not (Get-Command Get-Acl -ErrorAction SilentlyContinue)) { return 'unavailable' }
@@ -746,11 +692,8 @@ $toks = Get-ScriptArgv
 if (-not $toks -or $toks.Count -eq 0) { Show-Usage; exit 2 }
 
 # --- HARD-RULE control-char scan ---
-# Runs BEFORE trace init, before pre-capture, before ANY echo: an argument
-# containing a raw CR/LF (or U+2028/U+2029) is refused rc 2 'control
-# character in argument'. The refusal echoes NOTHING of the token beyond
-# its position index - such tokens would split a log line (or forge a
-# second trace line) and land raw in warning/trace paths.
+# Runs BEFORE trace init, pre-capture and ANY echo: an argument containing a raw
+# CR/LF (or U+2028/U+2029) is refused rc 2, echoing its POSITION index only.
 for ($ci = 0; $ci -lt $toks.Count; $ci++) {
     if ((Test-PwlArgControlChar ([string]$toks[$ci])) -ge 0) {
         Write-StdErr (Scrub-PwlPassTokens ('pwrshlexec: refusing: control character in argument at token position ' + $ci + ' (0-based). CR/LF/U+2028/U+2029 characters cannot be carried safely in a single argument (job logs would split or mangle it); re-run with every argument on one line, no embedded line breaks.'))
@@ -760,21 +703,16 @@ for ($ci = 0; $ci -lt $toks.Count; $ci++) {
 
 # --- logging init (before anything worth tracing) ---
 Initialize-PwlDebugTrace
-# Credential-stem normalization pass - runs before the FIRST trace write.
-# Any token that normalizes to a credential stem (p/pw/pwd/pass/password/
-# passwd, after stripping the leading run of '-'/'/' and case-folding;
-# exact-name exclusions pfile/priority/prompt) has its remainder captured
-# into the mask list - in EVERY form: glued, =, space-separated, slash,
-# multi-dash, tab. Over-masking is acceptable; leaking is not.
+# Credential-stem normalization pass - runs before the FIRST trace write: any
+# token normalizing to a credential stem (exclusions pfile/priority/prompt) has
+# its remainder masked, in EVERY form. Over-masking OK; leaking is not.
 foreach ($t0 in $toks) {
     $rem0 = Get-PwlCredRemainder ([string]$t0)
     if ($rem0 -and $script:PwlSecrets -notcontains $rem0) { $script:PwlSecrets += $rem0 }
 }
-# Provisional credential pre-capture: the -p value and the password env var
-# are the only secrets knowable before full parsing; masking them from the
-# start keeps even the earliest argv trace/event secret-free. The resolved
-# value is re-captured in the credential block below (over-masking is
-# acceptable; leaking is not).
+# Provisional credential pre-capture: the -p value and the password env var are
+# the only secrets knowable before full parsing; masking them from the start
+# keeps even the earliest argv trace/event secret-free (re-captured below).
 for ($pi = 0; $pi -lt $toks.Count; $pi++) {
     $pt = [string]$toks[$pi]
     if (($pt -ieq '-p' -or $pt -ieq '/p') -and ($pi + 1) -lt $toks.Count) {
@@ -788,11 +726,8 @@ for ($pi = 0; $pi -lt $toks.Count; $pi++) {
         if ($pv0 -and $script:PwlSecrets -notcontains $pv0) { $script:PwlSecrets += $pv0 }
     } elseif ($pt.StartsWith('-p', [StringComparison]::OrdinalIgnoreCase) -and $pt.Length -ge 3 -and $pt[2] -ne '=' -and $pt -ine '-pfile' -and $pt -ine '-priority') {
         # The glued -pVALUE form (no '='): -p<anything> is the password flag,
-        # value = the remainder. Known flag NAMES are excluded (-pfile,
-        # -priority): their tokens are flags, not glued passwords - capturing
-        # e.g. 'rriority' as a "secret" would corrupt unrelated trace lines.
-        # The value is captured for masking from the very first trace/event
-        # string, exactly like -p / -p=<value>.
+        # value = the remainder. Known flag NAMES (-pfile, -priority) are excluded
+        # - capturing e.g. 'rriority' as a "secret" would corrupt trace lines.
         $pv0 = $pt.Substring(2)
         if ($pv0 -and $script:PwlSecrets -notcontains $pv0) { $script:PwlSecrets += $pv0 }
     } elseif ($pt.StartsWith('/p=', [StringComparison]::OrdinalIgnoreCase)) {
@@ -824,29 +759,29 @@ $priMap = @{
 
 $seenCopy = $false
 $seenRemotedir = $false
-# -c seen but its source (the first bare token) not yet assigned. While
-# pending, a leading '\' / '@' token is NOT classified as a host list - the
-# -c following-token rule takes precedence (the token becomes the -c source
-# and reaches the UNC gate instead of silently becoming a host).
+# -c seen but its source (the first bare token) not yet assigned. While pending,
+# a leading '\' / '@' token is NOT a host list - the -c following-token rule
+# takes precedence (the token becomes the -c source and reaches the UNC gate).
 $copyPending = $false
-# The known flag set accepted in SLASH form (/flag, case-insensitive) with
-# the same handling as the dash forms. /p additionally takes '=value' (like
-# -p=<value>). Any /token outside this set is a payload argument, never a
-# flag (exact-name rule).
+# The known flag set accepted in SLASH form (/flag, case-insensitive) with the
+# same handling as the dash forms; /p additionally takes '=value'. Any /token
+# outside this set is a payload argument, never a flag (exact-name rule).
 $script:PwlSlashFlags = @('s', 'c', 'd', 'i', 'u', 'p', 'r', 'w', 'h', 'x', 'v',
     'nobanner', 'accepteula', 'ssl', 'http', 'insecuressl', 'allowunc', 'pfile',
     'keep', 'priority', 'timeout')
 $i = 0
 while ($i -lt $toks.Count) {
     $t = [string]$toks[$i]
-    # Slash-flag aliases for the KNOWN flag set (case-insensitive). A /token
-    # is a FLAG only on an exact known-name match (optionally '=value' for
-    # /p only); everything else (/qn /quiet /norestart /VERYSILENT passed to
-    # the payload) stays a payload argument. Flags parse ONLY before the
-    # first bare command token: the loop breaks at the first bare token, so
-    # every token after the command starts - dash OR slash - is a payload
-    # argument (documented psexec behavior: 'cmd /c "..."' - /c stays a
-    # command argument; see docs/PARITY-EXPECTATIONS.md 'cmd /c' row).
+    <#
+    Slash-flag aliases for the KNOWN flag set (case-insensitive). A /token is a
+    FLAG only on an exact known-name match (optionally '=value' for /p only);
+    everything else (/qn /quiet /norestart /VERYSILENT passed to the payload)
+    stays a payload argument. Flags parse ONLY before the first bare command
+    token: the loop breaks at the first bare token, so every token after the
+    command starts - dash OR slash - is a payload argument (documented psexec
+    behavior: 'cmd /c "..."' - /c stays a command argument; see docs/
+    PARITY-EXPECTATIONS.md 'cmd /c' row).
+    #>
     if ($t.Length -gt 1 -and $t.StartsWith('/')) {
         $slAll = $t.Substring(1).ToLower()
         $slEq = $slAll.IndexOf('=')
@@ -858,12 +793,9 @@ while ($i -lt $toks.Count) {
             $t = '-' + $slName
         }
     }
-    # A SLASH token in flag position that normalizes to a credential stem
-    # (p/pw/pwd/pass/password/passwd after stripping the leading '/' run +
-    # case-fold; exact-name exclusions pfile/priority/prompt; KNOWN flag
-    # aliases matched above and never reach here) is NEVER command-captured
-    # and never a payload token: actionable rc 2 refusal. The token content
-    # is never echoed (it can carry a password).
+    # A SLASH token in flag position normalizing to a credential stem (exclusions
+    # pfile/priority/prompt) is NEVER command-captured nor a payload token: rc 2
+    # refusal; the token content is never echoed (it can carry a password).
     if ($t.StartsWith('/')) {
         $crem = Get-PwlCredRemainder $t
         if ($null -ne $crem) {
@@ -873,15 +805,16 @@ while ($i -lt $toks.Count) {
         }
     }
     $n = $t.ToLower()
-    # A leading '\' / '@' token is a HOST LIST per the documented psexec
-    # positional grammar (computer spec FIRST, cmd LAST) - EXCEPT when -c is
-    # pending: the -c following-token rule takes precedence, so '-c
-    # \\build\share\file.exe' reads the file argument as the -c SOURCE (it
-    # then reaches the UNC gate below in BOTH backslash and slash forms;
-    # -allowunc escape semantics unchanged) instead of silently becoming a
-    # host. Value-taking options (-u/-p/-pfile/-w/-r/-timeout/-priority/-i)
-    # already consume their value token inside their own branch (before this
-    # classification runs), so option values never reach the host-list branch.
+    <#
+    A leading '\\' / '@' token is a HOST LIST per the documented psexec positional
+    grammar (computer spec FIRST, cmd LAST) - EXCEPT when -c is pending: the -c
+    following-token rule takes precedence, so '-c \\build\share\file.exe' reads
+    the file argument as the -c SOURCE (it then reaches the UNC gate below in
+    BOTH backslash and slash forms; -allowunc escape semantics unchanged) instead
+    of silently becoming a host. Value-taking options (-u/-p/-pfile/-w/-r/-
+    timeout/-priority/-i) already consume their value token inside their own
+    branch, so option values never reach the host-list branch.
+    #>
     if (-not $copyPending -and ($n.StartsWith('\\') -or $n.StartsWith('@'))) {
         # \\HOST1,HOST2  or  @file.txt
         if ($n.StartsWith('@')) {
@@ -894,18 +827,17 @@ while ($i -lt $toks.Count) {
                 exit 2
             }
             if (Test-Path -LiteralPath $hf) {
-                # STRICT reader. Trim the line; skip blanks; '#' lines are
-                # comments (counted - echoed under -v; psexec hosts files have
-                # NO comment syntax, this is our documented extension - ';' is
-                # NOT a comment here: psexec has no comment syntax to extend,
-                # so a ';' line is refused, never silently skipped or connected
-                # to). Every remaining line must be a valid host token: a
-                # leading '\' is stripped (documented behavior), then the
-                # remainder must be letters/digits/./_/- with at least one
-                # letter/digit. Invalid lines are refused with the LINE NUMBER
-                # only - never the raw line content (a hosts line can be
-                # credential-shaped; defensive). Zero connects to garbage or
-                # empty hosts.
+                <#
+                STRICT @file reader. Trim the line; skip blanks; '#' lines are comments
+                (counted - echoed under -v; psexec hosts files have NO comment syntax, this
+                is our documented extension - ';' is NOT a comment here, so a ';' line is
+                refused, never silently skipped). Every remaining line must be a valid host
+                token: a leading '\' is stripped (documented behavior), then the remainder
+                must be letters/digits/./_/- with at least one letter/digit. Invalid lines
+                are refused with the LINE NUMBER only - never the raw line content (a hosts
+                line can be credential-shaped; defensive). Zero connects to garbage or empty
+                hosts.
+                #>
                 $lnNo = 0
                 $hostsBefore = $optHosts.Count
                 foreach ($ln in (Get-Content -LiteralPath $hf)) {
@@ -942,10 +874,9 @@ while ($i -lt $toks.Count) {
         $i = $i + 1; continue
     }
     if ($n -eq '-u')  { if ($i + 1 -lt $toks.Count) { $optUser = $toks[$i + 1]; Write-PwlTrace 'parse' '-u accepted (user name)'; $i += 2 } else { Write-Warning '-u requires a value'; $i++ }; continue }
-    # -prompt EXPLICITLY permits the interactive credential prompt (humans
-    # only - never in BatchPatch jobs; README). The prompt itself is
-    # additionally gated on interactive stdin in the credential block below:
-    # a headless prompt exits 0 AT the prompt (silent no-op).
+    # -prompt EXPLICITLY permits the interactive credential prompt (humans only
+    # - never in BatchPatch jobs; README). The prompt is additionally gated on
+    # interactive stdin below: a headless prompt exits 0 AT the prompt (no-op).
     if ($n -eq '-prompt') { $optPrompt = $true; Write-PwlTrace 'parse' '-prompt -> interactive credential prompt permitted (humans only)'; $i++; continue }
     if ($n -eq '-p')  {
         # Reject -p values that look like flags: a password must not start
@@ -1016,14 +947,15 @@ while ($i -lt $toks.Count) {
         continue
     }
     if ($n -eq '-r') {
-        # Ambiguous by design (psexec uses -r servicename; this tool reuses it
-        # for the remote copy dir after -c). Disambiguate heuristically: after
-        # -c, a value containing ':', '\' or '/' => remote directory ('/' joins
-        # the class so a forward-slash UNC -r value is routed here and reaches
-        # the UNC gate - Test-PwlUncPath then refuses it; Windows service names
-        # cannot contain '/', so no legit value regresses). Anything else =>
-        # psexec service name => accepted and IGNORED (this tool never creates
-        # a service). First -r wins for remotedir.
+        <#
+        -r is ambiguous by design (psexec uses -r servicename; this tool reuses it for
+        the remote copy dir after -c). Disambiguate heuristically: after -c, a value
+        containing ':', '\' or '/' => remote directory ('/' joins the class so a
+        forward-slash UNC -r value is routed here and reaches the UNC gate - Test-
+        PwlUncPath then refuses it; Windows service names cannot contain '/', so no
+        legit value regresses). Anything else => psexec service name => accepted and
+        IGNORED (this tool never creates a service). First -r wins for remotedir.
+        #>
         if ($i + 1 -ge $toks.Count) { Write-Warning '-r requires a value'; $i++; continue }
         $rv = $toks[$i + 1]
         if ($seenCopy -and -not $seenRemotedir -and (([string]$rv).IndexOfAny([char[]]@(':','\','/')) -ge 0)) {
@@ -1035,22 +967,22 @@ while ($i -lt $toks.Count) {
         }
         $i += 2; continue
     }
-    # The glued -pVALUE form (no '='): -p<anything> is the password flag,
-    # value = the remainder. Same masking rules as -p=<value> (the value is
-    # pre-captured into the mask list before the first trace; rejection errors
-    # name the token only) and the SAME credential tier as -p / -p=*** the
-    # hierarchy -pfile > password env var > -p is applied in the credential
-    # block below. PLACEMENT IS LOAD-BEARING: this branch sits AFTER every
-    # exact-name flag branch (-p / -p=*** -pfile / -priority) and IMMEDIATELY
-    # BEFORE the unknown-flag branch, so known flags always win and only
-    # genuinely unknown -p* tokens are read as glued passwords (never a known
-    # flag name like -priority).
+    <#
+    The glued -pVALUE form (no '='): -p<anything> is the password flag, value = the
+    remainder. Same masking rules as -p=<value> (value pre-captured into the mask
+    list before the first trace; rejection errors name the token only) and the
+    SAME credential tier: the hierarchy -pfile > password env var > -p is applied
+    in the credential block below. PLACEMENT IS LOAD-BEARING: this branch sits
+    AFTER every exact-name flag branch (-p / -p=<value> / -pfile / -priority) and
+    IMMEDIATELY BEFORE the unknown-flag branch, so known flags always win and
+    only genuinely unknown -p* tokens are read as glued passwords (never a known
+    flag name like -priority).
+    #>
     if ($t.StartsWith('-p', [StringComparison]::OrdinalIgnoreCase) -and $t.Length -ge 3 -and $t[2] -ne '=') {
         $tRem = $t.Substring(2)
         # The old pattern's (?!file$) guard: the remainder must NOT be exactly
-        # 'file' (case-insensitive, with the same two fold chars mirrored:
-        # U+0130 -> 'i', U+212A -> 'k'). '-pfile' is the flag name; '-pfileX'
-        # is not and stays a glued password.
+        # 'file' (case-insensitive, same two fold chars mirrored: U+0130 -> 'i',
+        # U+212A -> 'k'). '-pfile' is the flag name; '-pfileX' stays a glued password.
         $tRemFold = $tRem
         if ($tRemFold.IndexOf([char]0x0130) -ge 0) { $tRemFold = $tRemFold.Replace([char]0x0130, 'i') }
         if ($tRemFold.IndexOf([char]0x212A) -ge 0) { $tRemFold = $tRemFold.Replace([char]0x212A, 'k') }
@@ -1065,13 +997,9 @@ while ($i -lt $toks.Count) {
         }
     }
     if ($n.StartsWith('-')) {
-        # Print the TOKEN NAME only - never anything glued after '=' (an
-        # unknown -whatever=<secret> must not leak into the warning, the
-        # trace, or job output). General token guard on top: any
-        # -p/-pw/-pwd/-password prefixed token in the warning gets its glued
-        # value replaced with *** (flag name preserved, value never echoed).
-        # -p* tokens are normally consumed as password forms before this
-        # branch; the guard covers any other path that could land here.
+        # Print the TOKEN NAME only - never anything glued after '=' (an unknown
+        # -whatever=<secret> must not leak). Scrub-PwlPassTokens on top masks any
+        # -p/-pw/-pwd/-password prefixed token; -p* forms are consumed before here.
         $tokName = $t
         $eqIx = $t.IndexOf('=')
         if ($eqIx -gt 0) { $tokName = $t.Substring(0, $eqIx) }
@@ -1087,17 +1015,19 @@ while ($i -lt $toks.Count) {
 
 if ($optHosts.Count -eq 0 -or $cmdTokens.Count -eq 0) { Show-Usage; exit 2 }
 
-# UNC egress controls. A UNC -c source, @file, or -w makes the PATCH SERVER
-# authenticate out to an attacker-named SMB share (NTLM coercion / hash
-# capture); a UNC -r makes the TARGET's session account (SYSTEM machine
-# account under -s, the -u account otherwise) authenticate out and write
-# .bat/.out to a third-party share. Every test goes through Test-PwlUncPath,
-# which normalizes slashes first, so the forward-slash UNC forms Windows also
-# accepts (//server/share) are refused too. UNC -r is refused on ALL paths,
-# with or without -s (an -s-only gate would leave the same egress shape open
-# for the non-SYSTEM case). Refuse all of these unless -allowunc is explicit.
-# (@file is checked inline above; -pfile is refused UNCONDITIONALLY in the
-# credential block - a credential file is never fetched from a share.)
+<#
+UNC egress controls. A UNC -c source, @file, or -w makes the PATCH SERVER
+authenticate out to an attacker-named SMB share (NTLM coercion / hash
+capture); a UNC -r makes the TARGET's session account (SYSTEM machine account
+under -s, the -u account otherwise) authenticate out and write .bat/.out to a
+third-party share. Every test goes through Test-PwlUncPath, which normalizes
+slashes first, so the forward-slash UNC forms Windows also accepts
+(//server/share) are refused too. UNC -r is refused on ALL paths, with or
+without -s (an -s-only gate would leave the same egress shape open for the
+non-SYSTEM case). Refuse all of these unless -allowunc is explicit. (@file is
+checked inline above; -pfile is refused UNCONDITIONALLY in the credential
+block - a credential file is never fetched from a share.)
+#>
 if (-not $optAllowUnc) {
     if ($optWorkDir -and (Test-PwlUncPath $optWorkDir)) {
         Write-StdErr (Scrub-PwlPassTokens "pwrshlexec: refusing UNC -w workdir '$optWorkDir' (patch-server SMB egress / NTLM coercion risk). Re-run with -allowunc or use a local path.")
@@ -1116,21 +1046,18 @@ if (-not $optAllowUnc) {
     }
 }
 
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------
 # Credential + session options
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------
 $cred = $null
-# Credential input hierarchy, most secure first:
-#   -pfile <path>  >  the password env var  >  -p <pass>  >  interactive prompt.
-# -p leaves the password on the command line (visible to 4688/Sysmon/BatchPatch
-# job store/history); -pfile and the password env var keep it off the command
-# line, so they take precedence over -p.
+# Credential input hierarchy, most secure first: -pfile > password env var >
+# -p > interactive prompt. -p leaves the password on the command line (visible
+# to 4688/Sysmon/BatchPatch history); -pfile and the env var keep it off it.
 $plainPass = $null
 if ($optPassFile) {
-    # A credential file is NEVER fetched from a UNC share - unconditionally,
-    # even with -allowunc. The read itself would be an ungated patch-server SMB
-    # auth-out, and the file's contents would become the password presented to
-    # every target. Checked BEFORE Test-Path so no SMB request is even made.
+    # A credential file is NEVER fetched from a UNC share - unconditionally, even
+    # with -allowunc (ungated patch-server SMB auth-out; contents would become the
+    # password for every target). Checked BEFORE Test-Path so no SMB request is made.
     if (Test-PwlUncPath $optPassFile) {
         Write-StdErr (Scrub-PwlPassTokens "pwrshlexec: refusing -pfile UNC path '$optPassFile' (credential files are never read from a remote share - even with -allowunc; use a local file).")
         Write-PwlEvent 199 ('refused UNC -pfile: ' + $optPassFile) 'Error'
@@ -1170,10 +1097,8 @@ if ($optUser) {
         $cred = New-Object System.Management.Automation.PSCredential($optUser, $sec)
     } elseif ($optPrompt) {
         # -prompt was passed EXPLICITLY - but a prompt under REDIRECTED stdin
-        # (headless: BatchPatch jobs, CI, `pwsh -File` with stdin at EOF)
-        # EXITS 0 AT THE PROMPT: a silent no-op that automation reads as job
-        # success. Refuse instead. The prompt exists for humans at an
-        # interactive console only.
+        # (headless: BatchPatch jobs, CI, EOF stdin) EXITS 0 AT THE PROMPT: a silent
+        # no-op automation reads as success. Refuse instead (prompt: humans only).
         if ([Console]::IsInputRedirected) {
             Write-StdErr (Scrub-PwlPassTokens 'pwrshlexec: -prompt requires an interactive console but stdin is redirected (headless). A prompt here would exit silently at EOF - supply -pfile, PWRSHLEXEC_PASS or -p instead.')
             Write-PwlEvent 199 '-prompt with redirected stdin: refused (headless; no prompt shown)' 'Error'
@@ -1183,11 +1108,9 @@ if ($optUser) {
         $cred = Get-Credential -UserName $optUser -Message 'pwrshlexec credential'
         $script:CredSource = 'prompt'
     } else {
-        # NEVER call Get-Credential without the explicit -prompt flag.
-        # Headless callers (BatchPatch = this tool's real caller) read rc 0
-        # at the prompt as job success (silent no-op). Actionable refusal
-        # instead - the rc-0 class is gone on every platform (Linux pwsh
-        # exits 0 at the prompt; Windows interactive would block/hang).
+        # NEVER call Get-Credential without the explicit -prompt flag: headless
+        # callers read rc 0 at the prompt as job success (silent no-op). Actionable
+        # refusal instead - the rc-0 class is gone on every platform.
         Write-StdErr (Scrub-PwlPassTokens 'pwrshlexec: no password source for -u; use -pfile / PWRSHLEXEC_PASS / -p or interactive -prompt. (-prompt is for humans at an interactive console only - never use it in BatchPatch jobs.)')
         Write-PwlEvent 199 '-u without a password source and without -prompt: refused (no interactive prompt in headless context)' 'Error'
         exit 2
@@ -1200,9 +1123,8 @@ if ($optUser) {
 if ($plainPass -and $script:PwlSecrets -notcontains $plainPass) { $script:PwlSecrets += $plainPass }
 Write-PwlTrace 'config' ('credential-source=' + $script:CredSource)
 Write-PwlEvent 160 ('config credential-source=' + $script:CredSource + ' debug-trace=' + $(if ($script:DebugTraceOn) { 'enabled' } else { 'disabled' }))
-# The trace-on event 160 line + the 'Debug trace: <path>' notice fire at the
-# gate decision (Initialize-PwlDebugTrace), so they are unconditional and
-# precede any trace write - nothing to do here.
+# The trace-on event 160 line + 'Debug trace: <path>' notice fire at the gate
+# decision (Initialize-PwlDebugTrace) - unconditional, before any trace write.
 # Memory hygiene: zero every plaintext copy once the PSCredential is built.
 $plainPass = $null
 $script:optPass = $null
@@ -1244,11 +1166,9 @@ if ($optInsecureSsl) {
 $sessOptHttp = New-PwlSessionOption
 
 function New-PwlSession {
-    # Transport logic: try WinRM HTTPS (5986) with -UseSSL first, fall back to
-    # HTTP 5985. Kerberos/NTLM is negotiated by WinRM itself
-    # (explicit -Credential forces NTLM/Kerberos to that account; otherwise
-    # the caller's identity is used). -ErrorAction Stop inside try/catch makes
-    # the fallback deterministic; callers catch and continue per-host.
+    # Transport: try WinRM HTTPS (5986) with -UseSSL first, fall back to HTTP
+    # 5985. Kerberos/NTLM is negotiated by WinRM itself. -ErrorAction Stop inside
+    # try/catch makes the fallback deterministic; callers catch and continue per-host.
     param([string]$Comp, [System.Management.Automation.PSCredential]$Credential, [string]$Mode)
     $errHttps = $null
     $script:LastTransport = $null   # recorded so the caller can report the negotiated transport honestly
@@ -1283,11 +1203,13 @@ function New-PwlSession {
     }
 }
 
-# ---------------------------------------------------------------------------
-# Remote worker scriptblock. Streams child stdout/stderr live by tailing the
-# redirect files over the session pipeline, and ends with a marker object
-# carrying the child exit code.
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------
+# Remote worker scriptblock
+# ------------------------------------------------------------
+<#
+Streams child stdout/stderr live by tailing the redirect files over the
+session pipeline, and ends with a marker object carrying the child exit code.
+#>
 $worker = {
     param($Exe, $ArgList, $Priority, $WorkDir, $AsSystem, $OutDir, $Tag, $TaskName, $BatchText, $TimeoutSec)
 
@@ -1335,10 +1257,8 @@ $worker = {
     try {
         if ($AsSystem) {
             # ---------------- SYSTEM path: native Task Scheduler ----------------
-            # NO Windows service is created. We register a one-shot task running
-            # as SYSTEM whose action is cmd.exe executing a generated .bat that
-            # redirects the payload's output to a file we tail through this
-            # session. Failure still unregisters the task (finally below).
+            # NO Windows service is created: a one-shot task runs as SYSTEM, its
+            # action cmd.exe on a generated .bat; failure still unregisters the task.
             $outFile = Join-Path $OutDir ('pwl-' + $Tag + '.out')
             $bat     = Join-Path $OutDir ('pwl-' + $Tag + '.bat')
             $errFile = $outFile   # .bat merges 2>&1 into $outFile
@@ -1384,23 +1304,20 @@ $worker = {
         }
         else {
             # ---------------- Non-SYSTEM path ----------------
-            # Start-Process under the WinRM-connected user, redirecting both
-            # streams to files in the fixed pwrshlexec work dir (created by the
-            # caller), tailed live here.
+            # Start-Process under the WinRM-connected user, both streams redirected
+            # to files in the fixed work dir (created by the caller), tailed live here.
             $outFile = Join-Path $OutDir ('pwl-' + $Tag + '.out')
             $errFile = Join-Path $OutDir ('pwl-' + $Tag + '.err')
-            # Start-Process -ArgumentList re-parses its argument string
-            # internally: array elements containing spaces MUST be quoted
-            # with CommandLineToArgv rules or they are split on the target
-            # (verified empirically; same trap on Windows and Linux pwsh).
+            # Start-Process -ArgumentList re-parses its argument string internally:
+            # array elements containing spaces MUST be quoted with CommandLineToArgv
+            # rules or they split on the target (verified; same trap on both pwsh).
             $argStr = $null
             if ($ArgList -and @($ArgList).Count -gt 0) {
                 $parts = @( $ArgList | ForEach-Object {
                     $s = [string]$_
-                    # Quote when the arg holds whitespace (space OR tab) or a
-                    # double quote - a char loop over the same character class
-                    # the old check used - or is empty (empty args are quoted
-                    # too so they survive as one empty argv).
+                    # Quote when the arg holds whitespace (space OR tab) or a double
+                    # quote - a char loop over the same class the old check used - or
+                    # is empty (empty args are quoted too so they survive as one argv).
                     $needsQuote = ($s -eq '')
                     if (-not $needsQuote) {
                         foreach ($ch in $s.ToCharArray()) {
@@ -1408,14 +1325,16 @@ $worker = {
                         }
                     }
                     if ($needsQuote) {
-                        # Canonical CommandLineToArgv escaping, inlined because this
-                        # scriptblock runs on the REMOTE side and cannot call a local
-                        # function. Inverse of the Win32 parser: a run of n backslashes
-                        # before a quote becomes 2n+1 backslashes + " (the parser reads
-                        # that as n backslashes + a literal "); a trailing backslash run
-                        # is doubled (2n) because our closing quote follows; any other
-                        # run stays literal; a bare quote becomes \". Empty args are
-                        # quoted too so they survive as one empty argv.
+                        <#
+                        Canonical CommandLineToArgv escaping, inlined because this
+                        scriptblock runs on the REMOTE side and cannot call a local
+                        function. Inverse of the Win32 parser: a run of n backslashes
+                        before a quote becomes 2n+1 backslashes + " (the parser reads
+                        that as n backslashes + a literal "); a trailing backslash run
+                        is doubled (2n) because our closing quote follows; any other
+                        run stays literal; a bare quote becomes \". Empty args are
+                        quoted too so they survive as one empty argv.
+                        #>
                         $sb = New-Object System.Text.StringBuilder
                         $L = $s.Length; $k = 0
                         while ($k -lt $L) {
@@ -1503,9 +1422,9 @@ $worker = {
     Write-Output (New-Object psobject -Property @{ '__PwlExit' = [int]$code })
 }
 
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------
 # Per-host orchestration
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------
 function Resolve-LocalFile {
     param([string]$Path, [string]$Base)
     if ([System.IO.Path]::IsPathRooted($Path)) { $cand = $Path }
@@ -1516,23 +1435,24 @@ function Resolve-LocalFile {
 }
 
 function ConvertTo-CmdBatArg {
-    # cmd.exe-safe quoting for one argument in a generated .bat. In cmd, a
-    # double-quoted string inerts the metacharacters & | < > ^ ( ) (it does NOT
-    # inert % or !, which batch semantics expand - documented caveat). So: double any
-    # embedded quote, and wrap the arg in quotes when it holds whitespace (space OR
-    # tab - cmd.exe splits on both) or a cmd metacharacter. Whitespace-only args (a
-    # bare space or tab) are quoted too, so they survive as one arg instead of
-    # vanishing on the bat line. Newlines/CR are REJECTED: a literal newline would
-    # split the bat line into a second command executed as SYSTEM.
+    <#
+    cmd.exe-safe quoting for one argument in a generated .bat. In cmd, a double-
+    quoted string inerts the metacharacters & | < > ^ ( ) (it does NOT inert % or
+    !, which batch semantics expand - documented caveat). So: double any embedded
+    quote, and wrap the arg in quotes when it holds whitespace (space OR tab -
+    cmd.exe splits on both) or a cmd metacharacter. Whitespace-only args (a bare
+    space or tab) are quoted too, so they survive as one arg instead of vanishing
+    on the bat line. Newlines/CR are REJECTED: a literal newline would split the
+    bat line into a second command executed as SYSTEM.
+    #>
     param([string]$s)
     if ($null -eq $s) { return '""' }
     if ($s.IndexOf([char]13) -ge 0 -or $s.IndexOf([char]10) -ge 0) {
         throw 'refusing to build a .bat: an argument contains a newline or CR; a newline would split the command line into a second SYSTEM command.'
     }
-    # Quote when the arg holds whitespace (space OR tab) or a cmd
-    # metacharacter (& | ^ < > ( ) ") - a char loop over the same character
-    # class the old check used. Double any embedded quote with a literal
-    # .Replace (not a pattern) and wrap in quotes.
+    # Quote when the arg holds whitespace (space OR tab) or a cmd metacharacter
+    # (& | ^ < > ( ) ") - char loop over the same class the old check used.
+    # Double embedded quotes with a literal .Replace (not a pattern), then wrap.
     $needsQuote = $false
     foreach ($ch in $s.ToCharArray()) {
         if ([char]::IsWhiteSpace($ch) -or '&|^<>()"'.IndexOf($ch) -ge 0) { $needsQuote = $true; break }
@@ -1553,24 +1473,24 @@ function Invoke-PwlOnHost {
     $localCopy = $null
     $remoteCopyPath = $null
 
-    # Fixed work dir: it must exist AND be locked down to SYSTEM + Administrators.
-    # ACL reality: the C:\ProgramData ROOT grants BUILTIN\Users Read & Execute
-    # only - no create - so a low-privileged local user cannot pre-create the
-    # default dir, and once the admin -u account creates C:\ProgramData\pwrshlexec
-    # the inherited Users:RX still cannot write into it. We nonetheless strip
-    # inheritance and grant ONLY SYSTEM (S-1-5-18) + Administrators (S-1-5-32-544)
-    # so the dir can never be raced (the race: swap the .bat / -c payload, or
-    # forge the .out).
-    # The existing-dir check is a trusted-SID ALLOWLIST, not a blocklist of
-    # specific known groups: an Allow write ACE to ANY SID outside
-    # {SYSTEM, Administrators} - Domain Users (every domain user is a member),
-    # INTERACTIVE, Power Users, CREATOR OWNER, the operator's own user SID,
-    # custom groups - fails the run CLOSED (event 155 + host abort) instead of
-    # running out of a dir that can be raced. The check runs on the create path
-    # too, after hardening, so it always reflects the DACL that will be used.
-    # The remote block RETURNS a status hashtable instead of throwing, so the
-    # caller can log event 155 (acl) before aborting the host; the fail-closed
-    # behaviour (throw -> host abort -> error 53) is unchanged.
+    <#
+    Fixed work dir: it must exist AND be locked down to SYSTEM + Administrators.
+    ACL reality: the C:\ProgramData ROOT grants BUILTIN\Users Read & Execute only -
+    no create - so a low-privileged local user cannot pre-create the default dir,
+    and once the admin -u account creates C:\ProgramData\pwrshlexec the inherited
+    Users:RX still cannot write into it. We nonetheless strip inheritance and grant
+    ONLY SYSTEM (S-1-5-18) + Administrators (S-1-5-32-544) so the dir can never be
+    raced (the race: swap the .bat / -c payload, or forge the .out).
+    The existing-dir check is a trusted-SID ALLOWLIST, not a blocklist of specific
+    known groups: an Allow write ACE to ANY SID outside {SYSTEM, Administrators} -
+    Domain Users (every domain user is a member), INTERACTIVE, Power Users, CREATOR
+    OWNER, the operator's own user SID, custom groups - fails the run CLOSED (event
+    155 + host abort) instead of running out of a dir that can be raced. The check
+    runs on the create path too, after hardening, so it always reflects the DACL
+    that will be used. The remote block RETURNS a status hashtable instead of
+    throwing, so the caller can log event 155 (acl) before aborting the host; the
+    fail-closed behaviour (throw -> host abort -> error 53) is unchanged.
+    #>
     $aclStatus = $null
     try {
         $aclStatus = Invoke-Command -Session $Session -ErrorAction Stop -ScriptBlock {
@@ -1630,11 +1550,9 @@ function Invoke-PwlOnHost {
         }
     }
 
-    # Self-healing sweep: clear stale pwl-* residue from earlier crashed/killed
-    # runs so the drop dir and Task Scheduler do not accumulate. Best-effort - a
-    # sweep failure must never abort the run. Skips Running tasks and age-gates
-    # files (24h) so a concurrent run on the same target is untouched. Logged to
-    # stderr so it cannot pollute Invoke-PwlOnHost's exit-code return.
+    # Self-healing sweep: clear stale pwl-* residue from earlier crashed/killed runs.
+    # Best-effort - a sweep failure must never abort the run. Skips Running tasks and
+    # age-gates files (24h) so a concurrent run is untouched; logs to stderr.
     try {
         $sweepLog = @(Invoke-Command -Session $Session -ErrorAction Stop -ScriptBlock {
             param($d)
@@ -1711,10 +1629,9 @@ function Invoke-PwlOnHost {
         Write-Output (PwlScrub "pwl -v: host=$Comp exe='$exe' args=[$($argList -join ' ')] priority=$(if ($optPriority) { $optPriority } else { 'default' }) system=$optSystem detach=$optDetach keep=$optKeep timeout=${optTimeout}s")
     }
 
-    # Build SYSTEM .bat text: payload command line with merged redirection;
-    # exit /b propagates the child exit code to the task's LastTaskResult.
-    # Each argument is quoted for cmd.exe so spaces group and the
-    # metacharacters & | < > ^ ( ) stay inert; newline/CR args are rejected.
+    # Build SYSTEM .bat text: payload command line with merged redirection; exit /b
+    # propagates the child exit code. Args are quoted for cmd.exe so spaces group and
+    # & | < > ^ ( ) stay inert; newline/CR args are rejected.
     $argLine = ''
     if ($argList.Count -gt 0) {
         $quotedArgs = @( $argList | ForEach-Object { ConvertTo-CmdBatArg ([string]$_) } )
@@ -1733,10 +1650,9 @@ function Invoke-PwlOnHost {
     $workerParams = @($exe, $argList, $optPriority, $optWorkDir, [bool]$optSystem,
                       $optRemoteDir, $tag, $taskName, $batchText, [int]$optTimeout)
 
-    # Events 130/120 + the scrubbed task action/argument trace. These are
-    # logged at the dispatch point: the REMOTE worker performs the actual task
-    # registration/unregistration; the local entries record what was dispatched
-    # (the event log lives on the patch server, where elevation exists).
+    # Events 130/120 + the scrubbed task action/argument trace, logged at the
+    # dispatch point: the REMOTE worker registers/unregisters the task; the local
+    # entries record what was dispatched (event log lives on the patch server).
     Write-PwlEvent 130 ('host=' + $Comp + ' exe=' + $exe + ' args=' + ($argList -join ' ') + ' priority=' + $(if ($optPriority) { $optPriority } else { 'default' }) + ' workdir=' + $(if ($optWorkDir) { $optWorkDir } else { '(default)' }))
     if ($optSystem) {
         Write-PwlEvent 120 ('host=' + $Comp + ' task=' + $taskName + ' SYSTEM=yes')
@@ -1784,12 +1700,14 @@ function Invoke-PwlOnHost {
 
 $script:DetachJobs = @()
 
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------
 # Main
-# ---------------------------------------------------------------------------
-# Command parsing: first bare token is the (possibly copied) program, the
-# rest are its arguments. With -c the first bare token is the LOCAL file to
-# copy (psexec semantics: -c copies the specified program).
+# ------------------------------------------------------------
+<#
+Command parsing: first bare token is the (possibly copied) program, the rest
+are its arguments. With -c the first bare token is the LOCAL file to copy
+(psexec semantics: -c copies the specified program).
+#>
 $cmdExeTok = $cmdTokens[0]
 $cmdArgToks = @()
 if ($cmdTokens.Count -gt 1) { $cmdArgToks = @($cmdTokens[1..($cmdTokens.Count - 1)]) }
@@ -1818,12 +1736,9 @@ foreach ($comp in $optHosts) {
     }
 
     Write-Output "Connecting to $comp..."
-    # The -insecuressl opt-in carries a DEDICATED audit record: exactly one
-    # event 190 + one trace line per host, at session-open. The flag relaxes
-    # certificate validation (SkipCACheck/SkipCNCheck) on the HTTPS 5986
-    # session option this host's connection is opened with; the event names
-    # the host so a log reader can tie the weakening to the connection it
-    # applies to.
+    # The -insecuressl opt-in carries a DEDICATED audit record: exactly one event
+    # 190 + one trace line per host at session-open. The flag relaxes certificate
+    # validation (SkipCACheck/SkipCNCheck); the event names the host it weakens.
     if ($optInsecureSsl) {
         Write-PwlTrace 'session' ('host=' + $comp + ' cert-validation=DISABLED-by-insecuressl (HTTPS SkipCACheck/SkipCNCheck)')
         Write-PwlEvent 190 ('cert validation disabled by -insecuressl for ' + $comp) 'Warning'
@@ -1844,12 +1759,9 @@ foreach ($comp in $optHosts) {
         $rc = Invoke-PwlOnHost -Session $sess -Comp $comp -ExeTok $cmdExeTok -ArgTokArr $cmdArgToks
         $sw.Stop()
         Write-PwlEvent 140 ('host=' + $comp + ' exit-code=' + $rc + ' duration-sec=' + [Math]::Round($sw.Elapsed.TotalSeconds, 1))
-        # Emit BOTH completion-line shapes per host. Line 1 is the documented
-        # psexec shape "<command> exited on <host> with error code <n>."
-        # (printed even for exit 0; command = exe BASENAME only, sanitized) so
-        # BatchPatch-style parsers keyed on psexec transcripts match; line 2 is
-        # our human-readable line, kept for continuity. These are RESULT lines,
-        # not banners: -nobanner keeps both (documented in README).
+        # Emit BOTH completion shapes per host - RESULT lines, not banners (-nobanner
+        # keeps both): line 1 the documented psexec shape "<command> exited on <host>
+        # with error code <n>." (even for exit 0; exe BASENAME only) for parsers.
         $exeLeaf = [string]$cmdExeTok
         $ixB = $exeLeaf.LastIndexOf([char]92)
         $ixS = $exeLeaf.LastIndexOf([char]47)
@@ -1859,11 +1771,9 @@ foreach ($comp in $optHosts) {
         if ($rc -ne 0 -and $script:OverallExit -eq 0) { $script:OverallExit = $rc }
     }
     catch {
-        # Tool-level error for this host: names THIS tool. Honesty note: the
-        # documented psexec completion shape is "<cmd> exited [on <host>] with
-        # error code <n>." (emitted above on success); this error line is this
-        # tool's own shape, not a psexec mirror. Continue with the remaining
-        # hosts.
+        # Tool-level error for this host: names THIS tool (the documented psexec
+        # completion shape is emitted above on success; this line is our own shape,
+        # not a psexec mirror). Continue with the remaining hosts.
         Write-StdErr (Scrub-PwlPassTokens ("pwrshlexec exited with error 53: " + $_.Exception.Message))
         Write-PwlEvent 102 ('host=' + $comp + ' error=' + $_.Exception.Message) 'Warning'
         Write-PwlTrace 'error' ('host=' + $comp + ' ' + $_.Exception.Message + ' STACK: ' + $_.ScriptStackTrace) 'ERROR'
@@ -1874,13 +1784,14 @@ foreach ($comp in $optHosts) {
     }
 }
 
-# Graceful teardown: let each detached worker FINISH so its remote finally
-# (unregister task + delete .bat/.out) actually runs, then remove the job
-# object. A hard "Start-Sleep 2; Remove-Job -Force" would tear the remote
-# runspace down before the worker's finally runs, leaking the task and files.
-# The worker is bounded by its own deadline (TimeoutSec + 60), so -d cannot
-# hang the script past that; the Wait-Job bound is a belt-and-braces cap
-# against a wedged worker.
+<#
+Graceful teardown: let each detached worker FINISH so its remote finally
+(unregister task + delete .bat/.out) actually runs, then remove the job object.
+A hard "Start-Sleep 2; Remove-Job -Force" would tear the remote runspace down
+before the worker's finally runs, leaking the task and files. The worker is
+bounded by its own deadline (TimeoutSec + 60), so -d cannot hang the script
+past that; the Wait-Job bound is a belt-and-braces cap against a wedged worker.
+#>
 if ($script:DetachJobs.Count -gt 0) {
     $waitSec = [Math]::Max(120, ($optTimeout + 120))
     foreach ($jb in $script:DetachJobs) {
